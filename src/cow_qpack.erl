@@ -1550,6 +1550,23 @@ table_get_dyn_pre_base_test() ->
 	{<<"c">>, <<"d">>} = table_get_dyn_pre_base(1, 3, State3),
 	ok.
 
+
+encode_single_and_reused_dynamic_entry_repro_test() ->
+	Enc0 = encoder_set_settings(4096, 10, init(encoder, 4096, 10)),
+	Dec0 = init(decoder, 4096, 10),
+	%% 1) Single new dynamic insertion (previously crashed decoder with lists:nth(0, ...))
+	H1 = [{<<"x-custom">>, <<"val-1">>}],
+	{ok, Block1, EncInstr1, Enc1} = encode_field_section(H1, 0, Enc0),
+	{ok, _DecInstr1, Dec1} = execute_encoder_instructions(iolist_to_binary(EncInstr1), Dec0),
+	{ok, H1, Ack1, Dec2} = decode_field_section(iolist_to_binary(Block1), 0, Dec1),
+	{ok, Enc2} = execute_decoder_instructions(Ack1, Enc1),
+	%% 2) Reusing an existing dynamic entry without inserting new ones
+	%% (previously computed negative DeltaBase = ReqInsertCount - Base -> 127 -> lists:nth(-125, ...))
+	{ok, Block2, EncInstr2, _Enc3} = encode_field_section(H1, 4, Enc2),
+	{ok, _DecInstr2, Dec3} = execute_encoder_instructions(iolist_to_binary(EncInstr2), Dec2),
+	{ok, H1, _Ack2, _Dec4} = decode_field_section(iolist_to_binary(Block2), 4, Dec3),
+	ok.
+
 table_get_dyn_post_base_test() ->
 	State0 = do_init(),
 	State1 = do_table_insert({<<"g">>, <<"h">>},
