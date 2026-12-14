@@ -1550,6 +1550,25 @@ table_get_dyn_pre_base_test() ->
 	{<<"c">>, <<"d">>} = table_get_dyn_pre_base(1, 3, State3),
 	ok.
 
+
+literal_dyn_name_ref_pre_base_repro_test() ->
+	%% RFC 9204 section 4.5.4: Literal Field Line with Dynamic Name Reference uses
+	%% pre-base relative indexing (Base - NameIndex - 1), NOT InsertCount-relative indexing.
+	Dec0 = init(decoder, 4096, 10),
+	SetCap = enc_int5(4096, 2#001),
+	Ins0 = iolist_to_binary([enc_str6(<<"x-first">>, no_huffman, 2#01), enc_str(<<"a">>, no_huffman)]),
+	Ins1 = iolist_to_binary([enc_str6(<<"x-second">>, no_huffman, 2#01), enc_str(<<"b">>, no_huffman)]),
+	{ok, _, Dec1} = execute_encoder_instructions(iolist_to_binary([SetCap, Ins0, Ins1]), Dec0),
+	%% Field section with ReqInsertCount=1, S=0, DeltaBase=0 => Base=1 (while InsertCount=2).
+	%% Literal with dynamic name ref NameIndex=0 => abs index Base - 0 - 1 = 0 => <<"x-first">>.
+	Block = iolist_to_binary([
+		<<2, 0>>,
+		enc_int4(0, 2#0100),
+		enc_str(<<"val">>, no_huffman)
+	]),
+	{ok, [{<<"x-first">>, <<"val">>}], _, _} = decode_field_section(Block, 0, Dec1),
+	ok.
+
 table_get_dyn_post_base_test() ->
 	State0 = do_init(),
 	State1 = do_table_insert({<<"g">>, <<"h">>},
