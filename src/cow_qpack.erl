@@ -1550,6 +1550,20 @@ table_get_dyn_pre_base_test() ->
 	{<<"c">>, <<"d">>} = table_get_dyn_pre_base(1, 3, State3),
 	ok.
 
+
+decode_invalid_ric_and_blocked_streams_limit_repro_test() ->
+	%% 1) EncInsertCount > FullRange must return {connection_error, qpack_decompression_failed, _},
+	%%    NOT {blocked, State}.
+	Dec0 = init(decoder, 64, 2),
+	{connection_error, qpack_decompression_failed, _} =
+		decode_field_section(<<10, 0>>, 0, Dec0),
+	%% 2) When MaxBlockedStreams = 0, even a single blocked stream must fail with
+	%%    {connection_error, qpack_decompression_failed, _} (RFC 9204 2.1.2).
+	DecNoBlock = init(decoder, 4096, 0),
+	{connection_error, qpack_decompression_failed, _} =
+		decode_field_section(<<2, 0>>, 0, DecNoBlock),
+	ok.
+
 table_get_dyn_post_base_test() ->
 	State0 = do_init(),
 	State1 = do_table_insert({<<"g">>, <<"h">>},
