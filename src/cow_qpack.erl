@@ -1550,6 +1550,24 @@ table_get_dyn_pre_base_test() ->
 	{<<"c">>, <<"d">>} = table_get_dyn_pre_base(1, 3, State3),
 	ok.
 
+
+encoder_must_not_evict_unacked_referenced_entries_repro_test() ->
+	%% Small table (128 bytes): stream 0 inserts & references 2 entries (46 + 46 = 92 bytes).
+	%% Stream 0 has NOT been acknowledged yet. Stream 4 encodes 2 more 46-byte headers.
+	%% Inserting them evicts entries 0 & 1 which stream 0 still needs!
+	Enc0 = encoder_set_settings(128, 10, init(encoder, 128, 10)),
+	Dec0 = init(decoder, 128, 10),
+	H0 = [{<<"x-k1">>, <<"value-0001">>}, {<<"x-k2">>, <<"value-0002">>}],
+	{ok, Block0, EncInstr0, Enc1} = encode_field_section(H0, 0, Enc0, #{huffman => false}),
+	{ok, _DecInstr0, Dec1} = execute_encoder_instructions(iolist_to_binary(EncInstr0), Dec0),
+	H4 = [{<<"x-k3">>, <<"value-0003">>}, {<<"x-k4">>, <<"value-0004">>}],
+	{ok, Block4, EncInstr4, _Enc2} = encode_field_section(H4, 4, Enc1, #{huffman => false}),
+	{ok, _DecInstr4, Dec2} = execute_encoder_instructions(iolist_to_binary(EncInstr4), Dec1),
+	%% Stream 0 arrives out-of-order: MUST decode to exact H0 without crashing!
+	{ok, H0, _, Dec3} = decode_field_section(iolist_to_binary(Block0), 0, Dec2),
+	{ok, H4, _, _Dec4} = decode_field_section(iolist_to_binary(Block4), 4, Dec3),
+	ok.
+
 table_get_dyn_post_base_test() ->
 	State0 = do_init(),
 	State1 = do_table_insert({<<"g">>, <<"h">>},
