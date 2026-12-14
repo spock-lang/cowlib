@@ -163,19 +163,16 @@ init(Role, MaxTableCapacity, MaxBlockedStreams) ->
 decode_field_section(Data, StreamID, State=#state{max_blocked_streams=MaxBlockedStreams,
 		insert_count=InsertCount, blocked_streams=BlockedStreams}) ->
 	{EncInsertCount, Rest} = dec_big_int(Data, 0, 0),
-	ReqInsertCount = decode_req_insert_count(EncInsertCount, State),
-	if
-		ReqInsertCount =< InsertCount ->
+	case decode_req_insert_count(EncInsertCount, State) of
+		Error = {connection_error, _, _} ->
+			Error;
+		ReqInsertCount when ReqInsertCount =< InsertCount ->
 			decode_field_section(Rest, StreamID, State, ReqInsertCount);
-		%% The stream is blocked and we do not allow that;
-		%% or there are already too many blocked streams.
-		map_size(BlockedStreams) > MaxBlockedStreams ->
+		_ when not is_map_key(StreamID, BlockedStreams),
+				map_size(BlockedStreams) >= MaxBlockedStreams ->
 			{connection_error, qpack_decompression_failed,
 				'More blocked streams than configuration allows. (RFC9204 2.1.2)'};
-		%% The stream is blocked and we allow that.
-		%% The caller must keep the data and retry after
-		%% calling the execute_encoder_instructions function.
-		true ->
+		_ ->
 			{blocked, State#state{blocked_streams=BlockedStreams#{StreamID => true}}}
 	end.
 
