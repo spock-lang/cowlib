@@ -251,7 +251,9 @@ decode(<<2#0001:4,Rest0/bits>>, State, Base, Acc) ->
 decode(<<2#01:2,_N:1,T:1,Rest0/bits>>, State, Base, Acc) ->
 	{NameIndex, <<H:1,Rest1/bits>>} = dec_int4(Rest0),
 	Name = case T of
-		0 -> table_get_name_dyn_rel(NameIndex, State);
+		0 ->
+			{N, _} = table_get_dyn_pre_base(NameIndex, Base, State),
+			N;
 		1 -> table_get_name_static(NameIndex)
 	end,
 	{ValueLen, Rest2} = dec_int7(Rest1),
@@ -708,9 +710,15 @@ encode_dyn_name([Entry = {Name, Value}|Tail], StreamID,
 						%% Indexed Field Line with Post-Base Index.
 						[enc_int4(PostBaseIndex, 2#0001)|Acc]);
 				false ->
-					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount0, Base, EncAcc,
-						%% Literal Field Line with Name Reference. N=0. T=0 (dynamic).
-						[[enc_int4(DynIndex, 2#0100)|enc_str(Value, HuffmanOpt)]|Acc])
+					ReqInsertCount = max(ReqInsertCount0, DynIndex + 1),
+					NameRef = if
+						DynIndex < Base ->
+							enc_int4(Base - DynIndex - 1, 2#0100);
+						true ->
+							enc_int3(DynIndex - Base, 2#00000)
+					end,
+					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount, Base, EncAcc,
+						[[NameRef|enc_str(Value, HuffmanOpt)]|Acc])
 			end;
 		%% When there are no name to reference, or the name
 		%% is found below the drain index, we do not attempt
