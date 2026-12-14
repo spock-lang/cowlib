@@ -500,7 +500,7 @@ encode_field_section(Headers, StreamID, State0=#state{
 		max_table_capacity=MaxTableCapacity, insert_count=InsertCount,
 		references=Refs0}, Opts) ->
 	State1 = encode_update_drain_info(State0),
-	Base = InsertCount + 1,
+	Base = InsertCount,
 	{ReqInsertCount, EncData, Data, State} = encode(
 		Headers, StreamID, State1,
 		huffman_opt(Opts), 0, Base, [], []),
@@ -513,10 +513,10 @@ encode_field_section(Headers, StreamID, State0=#state{
 			{S, DeltaBase} = if
 				%% We inserted new entries.
 				ReqInsertCount > Base ->
-					{2#1, ReqInsertCount - Base};
+					{2#1, ReqInsertCount - Base - 1};
 				%% We only used existing entries.
 				ReqInsertCount =< Base ->
-					{2#0, ReqInsertCount - Base}
+					{2#0, Base - ReqInsertCount}
 			end,
 			%% Save the reference to avoid draining entries too quickly.
 			Refs = case Refs0 of
@@ -647,20 +647,26 @@ encode_dyn([Entry|Tail], StreamID, State0=#state{draining_index=DrainingIndex},
 					%% table, we end up with a ReqInsertCount of 4. This means we
 					%% have to remove 2 from the difference to find the relative index.
 					DynIndexRel = ReqInsertCount - DynIndex - 2,
+					PostBaseIndex = ReqInsertCount - 1 - Base,
 					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, Base,
 						%% Duplicate.
 						[[EncInstr|enc_int5(DynIndexRel, 2#000)]|EncAcc],
-						%% Indexed Field Line. T=0 (dynamic).
-						[enc_int6(Base - ReqInsertCount, 2#10)|Acc]);
+						%% Indexed Field Line with Post-Base Index.
+						[enc_int4(PostBaseIndex, 2#0001)|Acc]);
 				false ->
 					encode_static_name([Entry|Tail], StreamID, State0, HuffmanOpt,
 						ReqInsertCount0, Base, EncAcc, Acc)
 			end;
 		DynIndex ->
-			ReqInsertCount = max(ReqInsertCount0, DynIndex),
+			ReqInsertCount = max(ReqInsertCount0, DynIndex + 1),
+			FieldLine = if
+				DynIndex < Base ->
+					enc_int6(Base - DynIndex - 1, 2#10);
+				true ->
+					enc_int4(DynIndex - Base, 2#0001)
+			end,
 			encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount, Base, EncAcc,
-				%% Indexed Field Line. T=0 (dynamic).
-				[enc_int6(Base - DynIndex - 1, 2#10)|Acc])
+				[FieldLine|Acc])
 	end.
 
 encode_static_name([Entry = {Name, Value}|Tail], StreamID, State0, HuffmanOpt,
@@ -983,10 +989,10 @@ appendix_b_encoder_test() ->
 	], 8, EncState6),
 	<<16#02>> = iolist_to_binary(EncData7),
 	<<
-		16#0500:16,
-		16#80,
+		16#0580:16,
+		16#10,
 		16#c1,
-		16#81
+		16#80
 	>> = iolist_to_binary(Data7),
 	#state{
 		capacity=220,
