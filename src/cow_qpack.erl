@@ -499,11 +499,11 @@ encode_field_section(Headers, StreamID, State0) ->
 encode_field_section(Headers, StreamID, State0=#state{
 		max_table_capacity=MaxTableCapacity, insert_count=InsertCount,
 		references=Refs0}, Opts) ->
-	State1 = encode_update_drain_info(State0),
+	State1 = encode_update_drain_info(State0, undefined),
 	Base = InsertCount + 1,
-	{ReqInsertCount, EncData, Data, State} = encode(
+	{ReqInsertCount, MinRefIdx, EncData, Data, State} = encode(
 		Headers, StreamID, State1,
-		huffman_opt(Opts), 0, Base, [], []),
+		huffman_opt(Opts), 0, undefined, Base, [], []),
 	case ReqInsertCount of
 		0 ->
 			{ok, [<<0:16>>|Data], EncData, State};
@@ -518,12 +518,12 @@ encode_field_section(Headers, StreamID, State0=#state{
 				ReqInsertCount =< Base ->
 					{2#0, ReqInsertCount - Base}
 			end,
-			%% Save the reference to avoid draining entries too quickly.
+			RefEntry = {MinRefIdx, ReqInsertCount},
 			Refs = case Refs0 of
 				#{StreamID := ICs} ->
-					Refs0#{StreamID => [ReqInsertCount|ICs]};
+					Refs0#{StreamID => [RefEntry|ICs]};
 				_ ->
-					Refs0#{StreamID => [ReqInsertCount]}
+					Refs0#{StreamID => [RefEntry]}
 			end,
 			{ok, [enc_big_int(EncInsertCount, <<>>), enc_int7(DeltaBase, S)|Data], EncData,
 				State#state{references=Refs}}
@@ -545,49 +545,29 @@ encode_field_section(Headers, StreamID, State0=#state{
 %% Finally we go over the dynamic table to count how much
 %% we can actually drain and what the draining index really is.
 encode_update_drain_info(State=#state{max_table_capacity=MaxCapacity,
-		insert_count=InsertCount, dyn_table=DynTable, references=Refs}) ->
-	PendingInsertCount = if
-		%% When we don't use the dynamic table, or we didn't insert
-		%% anything yet, there are no references. We can drain
-		%% everything but are still constrained by the max draining size.
-		Refs =:= #{} ->
-			InsertCount;
-		true ->
-			maps:fold(fun(_, ICs, V) ->
-				IC = hd(lists:reverse(ICs)),
-				case V of
-					undefined -> IC;
-					_ -> min(IC, V)
-				end
-			end, undefined, Refs)
+		insert_count=InsertCount, known_received_count=KnownReceivedCount,
+		dyn_table=DynTable, references=Refs}, CurMinRef) ->
+	RefLimit = maps:fold(fun(_, Entries, V) ->
+		lists:foldl(fun({MinIdx, _}, Acc) -> min(MinIdx, Acc) end, V, Entries)
+	end, KnownReceivedCount, Refs),
+	PendingIndex = case CurMinRef of
+		undefined -> RefLimit;
+		_ -> min(RefLimit, CurMinRef)
 	end,
-	%% We use a simple formula for calculating the maximum
-	%% draining size, found in nginx: we allow evicting
-	%% between 1/8th of the current table capacity and
-	%% 512 bytes, whichever is smaller. When the maximum
-	%% table capacity is small this formula may get us
-	%% a value that's too small to drain anything, so
-	%% we use 64 bytes as a minimum.
-	MaxDrainingSize0 = min(512, MaxCapacity div 8),
-	MaxDrainingSize = if
-		MaxDrainingSize0 < 64 -> 64;
-		true -> MaxDrainingSize0
-	end,
+	MaxDrainingSize = max(64, min(512, MaxCapacity div 8)),
 	{DrainingIndex, DrainingSize} =
 		encode_update_drain_loop(lists:reverse(DynTable),
-			InsertCount - length(DynTable), PendingInsertCount,
+			InsertCount - length(DynTable), PendingIndex,
 			0, MaxDrainingSize),
 	State#state{
 		draining_index=DrainingIndex,
 		draining_size=DrainingSize
 	}.
 
-%% We go over the dynamic table in reverse order. We stop
-%% when we either reach the PendingInsertCount value or get
-%% above MaxDrainingSize. It's not possible to go over the
-%% entire dynamic table because we have references.
+encode_update_drain_loop([], Index, _, Size, _) ->
+	{Index, Size};
 encode_update_drain_loop(_, Index, PendingIndex, Size, _)
-		when Index =:= PendingIndex ->
+		when Index >= PendingIndex ->
 	{Index, Size};
 encode_update_drain_loop([{EntrySize, _}|_], Index, _, Size, MaxSize)
 		when Size + EntrySize > MaxSize ->
@@ -595,141 +575,124 @@ encode_update_drain_loop([{EntrySize, _}|_], Index, _, Size, MaxSize)
 encode_update_drain_loop([{EntrySize, _}|Tail], Index, PendingIndex, Size, MaxSize) ->
 	encode_update_drain_loop(Tail, Index + 1, PendingIndex, Size + EntrySize, MaxSize).
 
+min_ref(undefined, Idx) -> Idx;
+min_ref(A, B) -> min(A, B).
+
 encode([], _StreamID, State, _HuffmanOpt,
-		ReqInsertCount, _Base, EncAcc, Acc) ->
-	{ReqInsertCount, lists:reverse(EncAcc), lists:reverse(Acc), State};
+		ReqInsertCount, MinRef, _Base, EncAcc, Acc) ->
+	{ReqInsertCount, MinRef, lists:reverse(EncAcc), lists:reverse(Acc), State};
 encode([{Name, Value0}|Tail], StreamID, State, HuffmanOpt,
-		ReqInsertCount, Base, EncAcc, Acc) ->
-	%% We conditionally call iolist_to_binary/1 because a small
-	%% but noticeable speed improvement happens when we do this.
-	%% (Or at least it did for cow_hpack.)
+		ReqInsertCount, MinRef, Base, EncAcc, Acc) ->
 	Value = if
 		is_binary(Value0) -> Value0;
 		true -> iolist_to_binary(Value0)
 	end,
 	Entry = {Name, Value},
 	encode_static([Entry|Tail], StreamID, State, HuffmanOpt,
-		ReqInsertCount, Base, EncAcc, Acc).
+		ReqInsertCount, MinRef, Base, EncAcc, Acc).
 
 encode_static([Entry|Tail], StreamID, State, HuffmanOpt,
-		ReqInsertCount, Base, EncAcc, Acc) ->
+		ReqInsertCount, MinRef, Base, EncAcc, Acc) ->
 	case table_find_static(Entry) of
 		not_found ->
 			encode_dyn([Entry|Tail], StreamID, State, HuffmanOpt,
-				ReqInsertCount, Base, EncAcc, Acc);
+				ReqInsertCount, MinRef, Base, EncAcc, Acc);
 		StaticIndex ->
 			encode(Tail, StreamID, State, HuffmanOpt,
-				ReqInsertCount, Base, EncAcc,
-				%% Indexed Field Line. T=1 (static).
+				ReqInsertCount, MinRef, Base, EncAcc,
 				[enc_int6(StaticIndex, 2#11)|Acc])
 	end.
 
 encode_dyn([Entry|Tail], StreamID, State0=#state{draining_index=DrainingIndex},
-		HuffmanOpt, ReqInsertCount0, Base, EncAcc, Acc) ->
+		HuffmanOpt, ReqInsertCount0, MinRef0, Base, EncAcc, Acc) ->
 	case table_find_dyn(Entry, State0) of
 		not_found ->
 			encode_static_name([Entry|Tail], StreamID, State0, HuffmanOpt,
-				ReqInsertCount0, Base, EncAcc, Acc);
-		%% When the index is below the drain index and there is enough
-		%% space in the table for duplicating the value, we do that
-		%% and use the duplicated index. If we can't then we must not
-		%% use the dynamic index for the field.
+				ReqInsertCount0, MinRef0, Base, EncAcc, Acc);
 		DynIndex when DynIndex < DrainingIndex ->
 			case encode_can_insert(Entry, State0) of
 				{true, EncInstr, State1} ->
-					{ok, State} = table_insert(Entry, State1),
-					#state{insert_count=ReqInsertCount} = State,
-					%% We must reference the relative index of the entry we duplicated
-					%% before we duplicated it. The newest entry starts at 0. If we
-					%% have 3 entries in the table, the oldest one will have a relative
-					%% index of 2. Because we already inserted the duplicate, our
-					%% ReqInsertCount has 1 added, so for our previously 3 entries
-					%% table, we end up with a ReqInsertCount of 4. This means we
-					%% have to remove 2 from the difference to find the relative index.
+					{ok, State2} = table_insert(Entry, State1),
+					#state{insert_count=ReqInsertCount} = State2,
+					MinRef = min_ref(MinRef0, ReqInsertCount - 1),
+					State = encode_update_drain_info(State2, MinRef),
 					DynIndexRel = ReqInsertCount - DynIndex - 2,
-					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, Base,
-						%% Duplicate.
+					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, MinRef, Base,
 						[[EncInstr|enc_int5(DynIndexRel, 2#000)]|EncAcc],
-						%% Indexed Field Line. T=0 (dynamic).
 						[enc_int6(Base - ReqInsertCount, 2#10)|Acc]);
 				false ->
 					encode_static_name([Entry|Tail], StreamID, State0, HuffmanOpt,
-						ReqInsertCount0, Base, EncAcc, Acc)
+						ReqInsertCount0, MinRef0, Base, EncAcc, Acc)
 			end;
 		DynIndex ->
 			ReqInsertCount = max(ReqInsertCount0, DynIndex),
-			encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount, Base, EncAcc,
-				%% Indexed Field Line. T=0 (dynamic).
+			MinRef = min_ref(MinRef0, DynIndex),
+			State1 = encode_update_drain_info(State0, MinRef),
+			encode(Tail, StreamID, State1, HuffmanOpt, ReqInsertCount, MinRef, Base, EncAcc,
 				[enc_int6(Base - DynIndex - 1, 2#10)|Acc])
 	end.
 
 encode_static_name([Entry = {Name, Value}|Tail], StreamID, State0, HuffmanOpt,
-		ReqInsertCount0, Base, EncAcc, Acc) ->
+		ReqInsertCount0, MinRef0, Base, EncAcc, Acc) ->
 	case table_find_name_static(Name) of
 		not_found ->
 			encode_dyn_name([Entry|Tail], StreamID, State0, HuffmanOpt,
-				ReqInsertCount0, Base, EncAcc, Acc);
+				ReqInsertCount0, MinRef0, Base, EncAcc, Acc);
 		StaticNameIndex ->
 			case encode_can_insert(Entry, State0) of
 				{true, EncInstr, State1} ->
-					{ok, State} = table_insert(Entry, State1),
-					#state{insert_count=ReqInsertCount} = State,
+					{ok, State2} = table_insert(Entry, State1),
+					#state{insert_count=ReqInsertCount} = State2,
+					MinRef = min_ref(MinRef0, ReqInsertCount - 1),
+					State = encode_update_drain_info(State2, MinRef),
 					PostBaseIndex = length(EncAcc),
-					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, Base,
-						%% Insert with Name Reference. T=1 (static).
+					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, MinRef, Base,
 						[[EncInstr, enc_int6(StaticNameIndex, 2#11)|enc_str(Value, HuffmanOpt)]
 							|EncAcc],
-						%% Indexed Field Line with Post-Base Index.
 						[enc_int4(PostBaseIndex, 2#0001)|Acc]);
 				false ->
-					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount0, Base, EncAcc,
-						%% Literal Field Line with Name Reference. N=0. T=1 (static).
+					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount0, MinRef0, Base, EncAcc,
 						[[enc_int4(StaticNameIndex, 2#0101)|enc_str(Value, HuffmanOpt)]|Acc])
 			end
 	end.
 
 encode_dyn_name([Entry = {Name, Value}|Tail], StreamID,
 		State0=#state{draining_index=DrainingIndex},
-		HuffmanOpt, ReqInsertCount0, Base, EncAcc, Acc) ->
+		HuffmanOpt, ReqInsertCount0, MinRef0, Base, EncAcc, Acc) ->
 	case table_find_name_dyn(Name, State0) of
-		%% We can reference the dynamic name.
 		DynIndex when is_integer(DynIndex), DynIndex >= DrainingIndex ->
 			case encode_can_insert(Entry, State0) of
 				{true, EncInstr, State1} ->
-					{ok, State} = table_insert(Entry, State1),
-					#state{insert_count=ReqInsertCount} = State,
-					%% See comment in encode_dyn for why we remove 2.
+					{ok, State2} = table_insert(Entry, State1),
+					#state{insert_count=ReqInsertCount} = State2,
+					MinRef = min_ref(MinRef0, ReqInsertCount - 1),
+					State = encode_update_drain_info(State2, MinRef),
 					DynIndexRel = ReqInsertCount - DynIndex - 2,
 					PostBaseIndex = length(EncAcc),
-					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, Base,
-						%% Insert with Name Reference. T=0 (dynamic).
+					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, MinRef, Base,
 						[[EncInstr, enc_int6(DynIndexRel, 2#10)|enc_str(Value, HuffmanOpt)]
 							|EncAcc],
-						%% Indexed Field Line with Post-Base Index.
 						[enc_int4(PostBaseIndex, 2#0001)|Acc]);
 				false ->
-					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount0, Base, EncAcc,
-						%% Literal Field Line with Name Reference. N=0. T=0 (dynamic).
+					MinRef = min_ref(MinRef0, DynIndex),
+					State1 = encode_update_drain_info(State0, MinRef),
+					encode(Tail, StreamID, State1, HuffmanOpt, ReqInsertCount0, MinRef, Base, EncAcc,
 						[[enc_int4(DynIndex, 2#0100)|enc_str(Value, HuffmanOpt)]|Acc])
 			end;
-		%% When there are no name to reference, or the name
-		%% is found below the drain index, we do not attempt
-		%% to refer to it.
 		_ ->
 			case encode_can_insert(Entry, State0) of
 				{true, EncInstr, State1} ->
-					{ok, State} = table_insert(Entry, State1),
-					#state{insert_count=ReqInsertCount} = State,
+					{ok, State2} = table_insert(Entry, State1),
+					#state{insert_count=ReqInsertCount} = State2,
+					MinRef = min_ref(MinRef0, ReqInsertCount - 1),
+					State = encode_update_drain_info(State2, MinRef),
 					PostBaseIndex = length(EncAcc),
-					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, Base,
-						%% Insert with Literal Name.
+					encode(Tail, StreamID, State, HuffmanOpt, ReqInsertCount, MinRef, Base,
 						[[EncInstr, enc_str6(Name, HuffmanOpt, 2#01)|enc_str(Value, HuffmanOpt)]
 							|EncAcc],
-						%% Indexed Field Line with Post-Base Index.
 						[enc_int4(PostBaseIndex, 2#0001)|Acc]);
 				false ->
-					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount0, Base, EncAcc,
-						%% Literal Field Line with Literal Name. N=0.
+					encode(Tail, StreamID, State0, HuffmanOpt, ReqInsertCount0, MinRef0, Base, EncAcc,
 						[[enc_str4(Name, HuffmanOpt, 2#0010)|enc_str(Value, HuffmanOpt)]|Acc])
 			end
 	end.
@@ -742,8 +705,8 @@ encode_can_insert({Name, Value}, State=#state{
 		size=Size, draining_size=DrainingSize}) ->
 	EntrySize = byte_size(Name) + byte_size(Value) + 32,
 	if
-		%% We have enough space in the current capacity,
-		%% without having to drain entries.
+		EntrySize > MaxCapacity ->
+			false;
 		EntrySize + Size =< Capacity ->
 			{true, <<>>, State};
 		%% We have enough space if we increase the capacity.
@@ -776,13 +739,13 @@ execute_decoder_instructions(<<2#1:1,Rest0/bits>>, State=#state{
 		known_received_count=KnownReceivedCount0, references=Refs}) ->
 	{StreamID, Rest} = dec_int7(Rest0),
 	case Refs of
-		#{StreamID := [InsertCount]} ->
+		#{StreamID := [{_, InsertCount}]} ->
 			KnownReceivedCount = max(KnownReceivedCount0, InsertCount),
 			execute_decoder_instructions(Rest, State#state{
 				known_received_count=KnownReceivedCount,
 				references=maps:remove(StreamID, Refs)});
 		#{StreamID := InsertCounts} ->
-			[InsertCount|InsertCountsTail] = lists:reverse(InsertCounts),
+			[{_, InsertCount}|InsertCountsTail] = lists:reverse(InsertCounts),
 			KnownReceivedCount = max(KnownReceivedCount0, InsertCount),
 			execute_decoder_instructions(Rest, State#state{
 				known_received_count=KnownReceivedCount,
